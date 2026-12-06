@@ -1,0 +1,559 @@
+package com.exambrow.siswa;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.NotificationManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.URL;
+
+public class MainActivity extends Activity {
+
+    // ===== KONFIGURASI SERVER BAWAAN (TERSEMBUNYI DARI SISWA) =====
+    private static final String PIN_PENGAWAS = "1234";
+    private static final String DEFAULT_OFFLINE_IP = "10.110.76.215";
+    private static final String DEFAULT_ONLINE_URL = "https://discovery-everyone-servers-cards.trycloudflare.com/siswa";
+    private static final int SERVER_HTTP_PORT = 8080;
+    private static final int DISCOVERY_UDP_PORT = 8081;
+    private static final String DISCOVER_MSG = "EXAMBROW_DISCOVER_SERVER";
+    private static final String DISCOVER_REPLY = "EXAMBROW_SERVER_ACTIVE";
+
+    private static final String PREFS_NAME = "exambrow_prefs";
+    private static final String KEY_OFFLINE_IP = "cfg_offline_ip";
+    private static final String KEY_ONLINE_URL = "cfg_online_url";
+
+    private FrameLayout rootLayout;
+    private LinearLayout setupPanel;
+    private FrameLayout examContainer;
+    private WebView webView;
+    private TextView txtStatus;
+    private ProgressBar progressBar;
+    private Button btnRetry;
+    private Button btnDnd;
+
+    private boolean isExamMode = false;
+    private int previousInterruptionFilter = NotificationManager.INTERRUPTION_FILTER_ALL;
+    private boolean dndActivatedByApp = false;
+
+    // Penghitung ketukan rahasia (5x ketuk judul untuk pengaturan pengawas)
+    private int secretTapCount = 0;
+    private long lastTapTime = 0;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        // Keamanan: Anti-Screenshot, Anti-Rekam Layar, & Layar Tetap Menyala
+        getWindow().setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        );
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        buildUi();
+        enterImmersiveMode();
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                () -> {
+                    if (isExamMode) {
+                        Toast.makeText(this, "Tombol Kembali dinonaktifkan selama ujian!", Toast.LENGTH_SHORT).show();
+                    } else {
+                        showExitPinDialog();
+                    }
+                }
+            );
+        }
+
+        // Langsung jalankan Auto-Switch (Offline LAN -> Online Cloudflare)
+        autoConnectSmart();
+    }
+
+    private void buildUi() {
+        rootLayout = new FrameLayout(this);
+        rootLayout.setBackgroundColor(Color.parseColor("#F1F5F9"));
+
+        // ===== TAMPILAN AWAL BERSIH (TANPA KOLOM IP / LINK) =====
+        setupPanel = new LinearLayout(this);
+        setupPanel.setOrientation(LinearLayout.VERTICAL);
+        setupPanel.setGravity(Gravity.CENTER);
+        setupPanel.setPadding(dp(24), dp(32), dp(24), dp(32));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(24), dp(28), dp(24), dp(26));
+        card.setBackground(makeRoundedBg("#FFFFFF", "#E2E8F0", 22));
+        card.setElevation(dp(4));
+
+        TextView title = new TextView(this);
+        title.setText("ExamBrow Siswa");
+        title.setTextSize(23);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(Color.parseColor("#0F172A"));
+        title.setGravity(Gravity.CENTER);
+        // Ketuk 5x untuk membuka menu rahasia Pengawas (ubah IP/Link jika berubah)
+        title.setOnClickListener(v -> {
+            long now = System.currentTimeMillis();
+            if (now - lastTapTime > 2000) secretTapCount = 0;
+            lastTapTime = now;
+            secretTapCount++;
+            if (secretTapCount >= 5) {
+                secretTapCount = 0;
+                showProctorConfigPinDialog();
+            }
+        });
+        card.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("Sistem Ujian Aman • Auto-Connect");
+        sub.setTextSize(13);
+        sub.setTextColor(Color.parseColor("#64748B"));
+        sub.setGravity(Gravity.CENTER);
+        sub.setPadding(0, dp(4), 0, dp(22));
+        card.addView(sub);
+
+        progressBar = new ProgressBar(this);
+        LinearLayout.LayoutParams pbParams = new LinearLayout.LayoutParams(dp(42), dp(42));
+        pbParams.gravity = Gravity.CENTER;
+        progressBar.setLayoutParams(pbParams);
+        card.addView(progressBar);
+
+        txtStatus = new TextView(this);
+        txtStatus.setText("Menghubungkan ke Server Ujian...");
+        txtStatus.setTextSize(13.5f);
+        txtStatus.setTextColor(Color.parseColor("#2563EB"));
+        txtStatus.setGravity(Gravity.CENTER);
+        txtStatus.setPadding(0, dp(14), 0, dp(20));
+        card.addView(txtStatus);
+
+        btnRetry = makeButton("Hubungkan Ulang ke Server", "#2563EB", "#FFFFFF");
+        btnRetry.setVisibility(View.GONE);
+        btnRetry.setOnClickListener(v -> autoConnectSmart());
+        card.addView(btnRetry, marginTop(4));
+
+        btnDnd = makeButton("Izinkan Blokir Notifikasi WA (DND)", "#FEF3C7", "#B45309");
+        btnDnd.setOnClickListener(v -> requestDndPermission());
+        card.addView(btnDnd, marginTop(12));
+
+        TextView note = new TextView(this);
+        note.setText("Keamanan Aktif: Anti-Screenshot • Kunci Layar • Blokir Back");
+        note.setTextSize(11);
+        note.setTextColor(Color.parseColor("#94A3B8"));
+        note.setGravity(Gravity.CENTER);
+        note.setPadding(0, dp(16), 0, 0);
+        card.addView(note);
+
+        setupPanel.addView(card, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        // ===== PANEL WEBVIEW UJIAN =====
+        examContainer = new FrameLayout(this);
+        examContainer.setVisibility(View.GONE);
+
+        webView = new WebView(this);
+        WebSettings ws = webView.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setDatabaseEnabled(true);
+        ws.setMediaPlaybackRequiresUserGesture(false);
+        ws.setSupportZoom(false);
+        ws.setBuiltInZoomControls(false);
+
+        webView.setWebChromeClient(new WebChromeClient());
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return false;
+            }
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    Toast.makeText(MainActivity.this,
+                        "Koneksi ke server terputus. Mencoba menyambung ulang...", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        examContainer.addView(webView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        Button btnExit = new Button(this);
+        btnExit.setText("Keluar");
+        btnExit.setAllCaps(false);
+        btnExit.setTextSize(11);
+        btnExit.setTextColor(Color.WHITE);
+        btnExit.setBackground(makeRoundedBg("#DC2626", "#B91C1C", 20));
+        btnExit.setPadding(dp(12), dp(4), dp(12), dp(4));
+        btnExit.setOnClickListener(v -> showExitPinDialog());
+
+        FrameLayout.LayoutParams exitParams = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)
+        );
+        exitParams.gravity = Gravity.TOP | Gravity.END;
+        exitParams.setMargins(0, dp(8), dp(8), 0);
+        examContainer.addView(btnExit, exitParams);
+
+        rootLayout.addView(setupPanel);
+        rootLayout.addView(examContainer);
+        setContentView(rootLayout);
+        updateDndButtonState();
+    }
+
+    /**
+     * AUTO-SWITCH PINTAR (TANPA MENAMPILKAN IP ATAU URL):
+     * 1. Cek Server Offline via UDP Auto-Discovery (WiFi/LAN lokal)
+     * 2. Cek Server Offline via IP cadangan (10.110.76.215)
+     * 3. Jika jalur Offline tidak aktif, otomatis pindah ke Server Online (Cloudflare)
+     */
+    private void autoConnectSmart() {
+        progressBar.setVisibility(View.VISIBLE);
+        btnRetry.setVisibility(View.GONE);
+        txtStatus.setText("Mencari jalur Server Ujian (Offline / Online)...");
+        txtStatus.setTextColor(Color.parseColor("#2563EB"));
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        final String savedOfflineIp = prefs.getString(KEY_OFFLINE_IP, DEFAULT_OFFLINE_IP).trim();
+        final String savedOnlineUrl = normalizeUrl(prefs.getString(KEY_ONLINE_URL, DEFAULT_ONLINE_URL));
+
+        new Thread(() -> {
+            String targetUrl = null;
+            String modeLabel = "";
+
+            // 1. Cek UDP Discovery LAN (paling cepat untuk jaringan lokal)
+            String discoveredIp = discoverLanServerUdp();
+            if (discoveredIp != null && !discoveredIp.isEmpty()) {
+                String lanUrl = "http://" + discoveredIp + ":" + SERVER_HTTP_PORT + "/siswa";
+                if (isUrlReachable(lanUrl, 1500)) {
+                    targetUrl = lanUrl;
+                    modeLabel = "Terhubung (Mode Offline LAN)";
+                }
+            }
+
+            // 2. Jika UDP terblokir router, cek IP LAN cadangan secara langsung
+            if (targetUrl == null && !savedOfflineIp.isEmpty()) {
+                String fallbackLanUrl = normalizeUrl(savedOfflineIp);
+                if (isUrlReachable(fallbackLanUrl, 1500)) {
+                    targetUrl = fallbackLanUrl;
+                    modeLabel = "Terhubung (Mode Offline Lokal)";
+                }
+            }
+
+            // 3. Jika jalur Offline tidak terjangkau, otomatis switch ke Server Online Cloudflare
+            if (targetUrl == null && !savedOnlineUrl.isEmpty()) {
+                runOnUiThread(() -> txtStatus.setText("Jalur lokal tidak terdeteksi. Beralih ke Server Online..."));
+                if (isUrlReachable(savedOnlineUrl, 3500)) {
+                    targetUrl = savedOnlineUrl;
+                    modeLabel = "Terhubung (Mode Online)";
+                }
+            }
+
+            final String finalUrl = targetUrl;
+            final String finalMode = modeLabel;
+            runOnUiThread(() -> {
+                progressBar.setVisibility(View.GONE);
+                if (finalUrl != null) {
+                    txtStatus.setText(finalMode);
+                    txtStatus.setTextColor(Color.parseColor("#059669"));
+                    openExamUrl(finalUrl);
+                } else {
+                    txtStatus.setText("Server ujian belum aktif.\nPastikan WiFi sekolah atau internet menyala, lalu coba lagi.");
+                    txtStatus.setTextColor(Color.parseColor("#D97706"));
+                    btnRetry.setVisibility(View.VISIBLE);
+                }
+            });
+        }).start();
+    }
+
+    private String discoverLanServerUdp() {
+        DatagramSocket socket = null;
+        try {
+            socket = new DatagramSocket();
+            socket.setBroadcast(true);
+            socket.setSoTimeout(1400);
+
+            byte[] sendData = DISCOVER_MSG.getBytes();
+            DatagramPacket sendPacket = new DatagramPacket(
+                sendData, sendData.length,
+                InetAddress.getByName("255.255.255.255"), DISCOVERY_UDP_PORT
+            );
+            socket.send(sendPacket);
+
+            byte[] recvBuf = new byte[256];
+            DatagramPacket recvPacket = new DatagramPacket(recvBuf, recvBuf.length);
+            socket.receive(recvPacket);
+            String reply = new String(recvPacket.getData(), 0, recvPacket.getLength()).trim();
+            if (reply.startsWith(DISCOVER_REPLY)) {
+                return recvPacket.getAddress().getHostAddress();
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (socket != null) socket.close();
+        }
+        return null;
+    }
+
+    private boolean isUrlReachable(String urlStr, int timeoutMs) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestMethod("GET");
+            conn.setInstanceFollowRedirects(true);
+            int code = conn.getResponseCode();
+            return (code >= 200 && code < 400);
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private String normalizeUrl(String raw) {
+        String s = raw.trim();
+        if (s.isEmpty()) return "";
+        if (!s.startsWith("http://") && !s.startsWith("https://")) {
+            if (s.contains("trycloudflare.com")) s = "https://" + s;
+            else {
+                s = "http://" + s;
+                if (!s.contains(":" + SERVER_HTTP_PORT) && !s.contains("/")) s = s + ":" + SERVER_HTTP_PORT;
+            }
+        }
+        if (!s.endsWith("/siswa") && !s.endsWith("/siswa/")) {
+            s = s.endsWith("/") ? (s + "siswa") : (s + "/siswa");
+        }
+        return s;
+    }
+
+    private void openExamUrl(String url) {
+        if (isInMultiWindowMode()) {
+            Toast.makeText(this, "Tutup mode Split-Screen terlebih dahulu!", Toast.LENGTH_LONG).show();
+            btnRetry.setVisibility(View.VISIBLE);
+            return;
+        }
+        isExamMode = true;
+        setupPanel.setVisibility(View.GONE);
+        examContainer.setVisibility(View.VISIBLE);
+        activateDoNotDisturb();
+        try { startLockTask(); } catch (Exception ignored) {}
+        enterImmersiveMode();
+        webView.loadUrl(url);
+    }
+
+    // Menu tersembunyi khusus Pengawas (ketuk judul 5x) untuk update IP/Link Cloudflare jika berubah
+    private void showProctorConfigPinDialog() {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setHint("Masukkan PIN Pengawas");
+
+        new AlertDialog.Builder(this)
+            .setTitle("Pengaturan Server (Pengawas)")
+            .setView(input)
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Buka", (d, w) -> {
+                if (PIN_PENGAWAS.equals(input.getText().toString().trim())) {
+                    showProctorServerEditDialog();
+                } else {
+                    Toast.makeText(this, "PIN salah!", Toast.LENGTH_SHORT).show();
+                }
+            })
+            .show();
+    }
+
+    private void showProctorServerEditDialog() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        EditText edtIp = new EditText(this);
+        edtIp.setHint("IP Server Offline (cth: 10.110.76.215)");
+        edtIp.setText(prefs.getString(KEY_OFFLINE_IP, DEFAULT_OFFLINE_IP));
+        box.addView(edtIp);
+
+        EditText edtOnline = new EditText(this);
+        edtOnline.setHint("Link Cloudflare Online");
+        edtOnline.setText(prefs.getString(KEY_ONLINE_URL, DEFAULT_ONLINE_URL));
+        box.addView(edtOnline);
+
+        new AlertDialog.Builder(this)
+            .setTitle("Ubah Alamat Server Auto-Switch")
+            .setView(box)
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Simpan & Hubungkan", (d, w) -> {
+                prefs.edit()
+                    .putString(KEY_OFFLINE_IP, edtIp.getText().toString().trim())
+                    .putString(KEY_ONLINE_URL, edtOnline.getText().toString().trim())
+                    .apply();
+                Toast.makeText(this, "Pengaturan server diperbarui!", Toast.LENGTH_SHORT).show();
+                autoConnectSmart();
+            })
+            .show();
+    }
+
+    private void requestDndPermission() {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null && !nm.isNotificationPolicyAccessGranted()) {
+            Toast.makeText(this, "Aktifkan izin untuk 'ExamBrow Siswa' lalu kembali.", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS));
+        } else {
+            Toast.makeText(this, "Izin blokir notifikasi WA (DND) sudah aktif!", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void updateDndButtonState() {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null && nm.isNotificationPolicyAccessGranted()) {
+            btnDnd.setText("Blokir Notifikasi WA (DND): AKTIF");
+            btnDnd.setBackground(makeRoundedBg("#DCFCE7", "#86EFAC", 12));
+            btnDnd.setTextColor(Color.parseColor("#166534"));
+        }
+    }
+
+    private void activateDoNotDisturb() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null && nm.isNotificationPolicyAccessGranted()) {
+                previousInterruptionFilter = nm.getCurrentInterruptionFilter();
+                nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_NONE);
+                dndActivatedByApp = true;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void restoreDoNotDisturb() {
+        try {
+            if (dndActivatedByApp) {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null && nm.isNotificationPolicyAccessGranted()) {
+                    nm.setInterruptionFilter(previousInterruptionFilter);
+                }
+                dndActivatedByApp = false;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void showExitPinDialog() {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setHint("Masukkan PIN Pengawas");
+
+        new AlertDialog.Builder(this)
+            .setTitle("Keluar ExamBrow Siswa")
+            .setMessage("Masukkan PIN Pengawas untuk keluar dengan aman.")
+            .setView(input)
+            .setCancelable(true)
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Keluar", (dialog, which) -> {
+                if (PIN_PENGAWAS.equals(input.getText().toString().trim())) {
+                    isExamMode = false;
+                    restoreDoNotDisturb();
+                    try { stopLockTask(); } catch (Exception ignored) {}
+                    finishAffinity();
+                } else {
+                    Toast.makeText(this, "PIN Pengawas salah!", Toast.LENGTH_SHORT).show();
+                }
+            })
+            .show();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        enterImmersiveMode();
+        updateDndButtonState();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) enterImmersiveMode();
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onBackPressed() {
+        if (isExamMode) {
+            Toast.makeText(this, "Tombol Kembali dinonaktifkan selama ujian!", Toast.LENGTH_SHORT).show();
+        } else {
+            showExitPinDialog();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void enterImmersiveMode() {
+        getWindow().getDecorView().setSystemUiVisibility(
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            | View.SYSTEM_UI_FLAG_FULLSCREEN
+            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        );
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable makeRoundedBg(String fillHex, String strokeHex, int radiusDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(Color.parseColor(fillHex));
+        gd.setStroke(dp(1), Color.parseColor(strokeHex));
+        gd.setCornerRadius(dp(radiusDp));
+        return gd;
+    }
+
+    private Button makeButton(String text, String bgHex, String txtHex) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(14);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextColor(Color.parseColor(txtHex));
+        b.setBackground(makeRoundedBg(bgHex, bgHex, 12));
+        b.setPadding(dp(14), dp(12), dp(14), dp(12));
+        return b;
+    }
+
+    private LinearLayout.LayoutParams marginTop(int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        lp.topMargin = dp(topDp);
+        return lp;
+    }
+}
