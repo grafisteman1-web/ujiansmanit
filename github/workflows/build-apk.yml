@@ -1,0 +1,49 @@
+# ujiansmanit
+name: Build ExamBrow Siswa APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil Kode Proyek
+        uses: actions/checkout@v4
+
+      - name: Siapkan Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Siapkan Lisensi Android SDK
+        run: |
+          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
+      - name: Siapkan Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Build File APK
+        run: |
+          if [ -f "build.gradle" ]; then
+            gradle assembleDebug --stacktrace
+          elif [ -f "ExamBrowSiswaAPK/build.gradle" ]; then
+            cd ExamBrowSiswaAPK
+            gradle assembleDebug --stacktrace
+          else
+            echo "ERROR: File build.gradle tidak ditemukan! Pastikan folder app dan build.gradle sudah terupload."
+            ls -la
+            exit 1
+          fi
+
+      - name: Simpan Hasil ExamBrowSiswa.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExamBrowSiswa-APK
+          path: "**/app/build/outputs/apk/debug/app-debug.apk"
