@@ -48,7 +48,6 @@ uses: actions/checkout@v4
 
       mkdir -p "$APP_DIR/app/src/main/res/drawable"
 
-      # Pastikan ic_notification.xml selalu tersedia (mencegah error cannot find symbol)
       if [ ! -f "$APP_DIR/app/src/main/res/drawable/ic_notification.xml" ]; then
         cat > "$APP_DIR/app/src/main/res/drawable/ic_notification.xml" <<'EOF'
       <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -63,7 +62,6 @@ uses: actions/checkout@v4
       EOF
       fi
 
-      # Cari file gambar ikon kustom (PNG/JPG/WEBP)
       ICON_SRC=""
       for f in "icon.png" "ic_launcher.png" "Gemini_Generated_Image_0522ffe5f2cf2eae.png" \
                "$APP_DIR/icon.png" "$APP_DIR/ic_launcher.png" "$APP_DIR/Gemini_Generated_Image_0522ffe5f2cf2eae.png" \
@@ -80,11 +78,9 @@ uses: actions/checkout@v4
                  "$APP_DIR/app/src/main/res/drawable-nodpi" \
                  "$APP_DIR/app/src/main/res/mipmap-anydpi-v26"
 
-        # Hapus XML lama yang berpotensi bentrok / memakai inset %
         rm -f "$APP_DIR/app/src/main/res/mipmap-anydpi/ic_launcher.xml"
         rm -f "$APP_DIR/app/src/main/res/drawable/ic_launcher_fg.xml"
 
-        # Konversi paksa ke PNG32 asli + padding aman 16% via ImageMagick
         if command -v convert >/dev/null 2>&1; then
           TMP_ICON="/tmp/exambrow_icon_src"
           cp "$ICON_SRC" "$TMP_ICON"
