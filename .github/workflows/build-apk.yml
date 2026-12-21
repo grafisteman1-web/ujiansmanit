@@ -17,18 +17,16 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Siapkan Android SDK & Lisensi
-        uses: android-actions/setup-android@v3
-
-      - name: Pasang Build-Tools & Platform SDK 34
+      - name: Siapkan Lisensi & Android SDK 34 (Bawaan Runner)
         run: |
-          SDKMGR="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMGR" ]; then
             SDKMGR="$(command -v sdkmanager || true)"
           fi
           if [ -n "$SDKMGR" ]; then
-            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
-            yes | "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
+            yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+            yes | "$SDKMGR" --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
           fi
 
       - name: Siapkan Gradle
@@ -94,8 +92,12 @@ jobs:
             if [ -n "$IMG_CMD" ]; then
               TMP_ICON="/tmp/exambrow_icon_src"
               cp "$ICON_SRC" "$TMP_ICON"
-              "$IMG_CMD" "$TMP_ICON" -background white -alpha remove -alpha off -resize 192x192 -gravity center -extent 192x192 PNG32:"$APP_DIR/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"
-              "$IMG_CMD" "$TMP_ICON" -background white -alpha remove -alpha off -resize 304x304 -gravity center -extent 432x432 PNG32:"$APP_DIR/app/src/main/res/drawable-nodpi/ic_launcher_fg_img.png"
+              if ! "$IMG_CMD" "$TMP_ICON" -background white -alpha remove -alpha off -resize 192x192 -gravity center -extent 192x192 PNG32:"$APP_DIR/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"; then
+                cp "$TMP_ICON" "$APP_DIR/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"
+              fi
+              if ! "$IMG_CMD" "$TMP_ICON" -background white -alpha remove -alpha off -resize 304x304 -gravity center -extent 432x432 PNG32:"$APP_DIR/app/src/main/res/drawable-nodpi/ic_launcher_fg_img.png"; then
+                cp "$TMP_ICON" "$APP_DIR/app/src/main/res/drawable-nodpi/ic_launcher_fg_img.png"
+              fi
               rm -f "$TMP_ICON"
             else
               cp "$ICON_SRC" "$APP_DIR/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"
